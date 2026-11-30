@@ -1101,3 +1101,276 @@ test('AgyRunner auto-recovers from transient 401 auth errors, supports interrupt
     } catch {}
   }
 });
+
+test('router server persists & merges agy available_commands_update into GET /api/command and keeps leading slash commands at byte 0', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cmd-e2e-'));
+  const mockAgyCmd = path.join(tempDir, process.platform === 'win32' ? 'mock-agy.cmd' : 'mock-agy.sh');
+  const mockAgyJs = path.join(tempDir, 'mock-agy.mjs');
+  const promptsLogFile = path.join(tempDir, 'cmd-prompts-log.json');
+
+  fs.writeFileSync(
+    mockAgyJs,
+    [
+      "import fs from 'node:fs';",
+      "import readline from 'node:readline';",
+      `const promptsLogFile = ${JSON.stringify(promptsLogFile)};`,
+      "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+      "rl.on('line', (line) => {",
+      "  if (!line.trim()) return;",
+      "  const req = JSON.parse(line);",
+      "  if (req.method === 'initialize') {",
+      "    console.log(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentCapabilities: {} } }));",
+      "    return;",
+      "  }",
+      "  if (req.method === 'session/new' || req.method === 'session/resume') {",
+      "    console.log(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: 'conv_cmd_acp' } }));",
+      "    console.log(JSON.stringify({",
+      "      jsonrpc: '2.0',",
+      "      method: 'session/update',",
+      "      params: {",
+      "        sessionId: 'conv_cmd_acp',",
+      "        update: {",
+      "          sessionUpdate: 'available_commands_update',",
+      "          availableCommands: [",
+      "            { name: 'compact', description: 'Duplicate upstream command' },",
+      "            { name: 'plan', description: 'Plan carefully before executing a task.' },",
+      "            { name: 'grill-me', description: 'Interview me to align on a plan.' },",
+      "            { name: 'boost', description: 'Invoke the Boost multi-agent orchestrator for complex tasks.', input: { hint: 'goal' } },",
+      "          ],",
+      "        },",
+      "      },",
+      "    }));",
+      "    return;",
+      "  }",
+      "  if (req.method === 'session/set_model' || req.method === 'session/set_config_option' || req.method === 'session/set_mode') {",
+      "    console.log(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} }));",
+      "    return;",
+      "  }",
+      "  if (req.method === 'session/prompt') {",
+      "    const text = (req.params?.prompt || []).filter((b) => b.type === 'text').map((b) => b.text).join('\\n');",
+      "    const existing = fs.existsSync(promptsLogFile) ? JSON.parse(fs.readFileSync(promptsLogFile, 'utf8')) : [];",
+      "    existing.push(text);",
+      "    fs.writeFileSync(promptsLogFile, JSON.stringify(existing, null, 2), 'utf8');",
+      "    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'conv_cmd_acp', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'cmd ok' } } } }));",
+      "    console.log(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn', usage: { inputTokens: 5, outputTokens: 2 } } }));",
+      "  }",
+      "});",
+    ].join('\n'),
+    'utf8',
+  );
+
+  if (process.platform === 'win32') {
+    fs.writeFileSync(mockAgyCmd, `@echo off\r\n"${process.execPath}" "${mockAgyJs}" %*\r\n`, 'utf8');
+  } else {
+    fs.writeFileSync(mockAgyCmd, `#!/usr/bin/env bash\n"${process.execPath}" "${mockAgyJs}" "$@"\n`, { mode: 0o755 });
+  }
+
+  let sessionCounter = 0;
+  const upstream = http.createServer((req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname === '/api/event') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ id: 'evt_up_cmd', created: 1, type: 'server.connected', data: {} })}\n\n`);
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/command') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: [
+            { name: 'compact', description: 'OpenCode compact' },
+            { name: 'review', description: 'Review changes' },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/session') {
+      const id = `ses_cmd_${++sessionCounter}`;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: {
+            id,
+            projectID: 'global',
+            location: { directory: 'E:/proj' },
+            time: { created: 100, updated: 100 },
+            cost: 0,
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === 'GET' && /^\/api\/session\/[^/]+\/message$/.test(url.pathname)) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [], cursor: {} }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
+  const catalogFactory = () => ({
+    source: 'mock',
+    provider: buildAgyProviderInfo(),
+    models: [toOpenCodeModelInfo({ id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', variants: ['high'] })],
+    variantTargets: new Map([['gemini-4-hydrogen', new Map([['__default__', 'gemini-4-hydrogen-high']])]]),
+  });
+
+  const store = new RouterStore(tempDir);
+  const sseHub = new SseHub({ upstreamUrl: () => upstreamBase, authHeader: () => null });
+  const agyRunner = new AgyRunner({
+    store,
+    sseHub,
+    env: { ...process.env, AGY_ROUTER_AGY_BIN: mockAgyCmd, AGY_ROUTER_HOME_DIR: tempDir, AGY_ROUTER_AUTO_TITLE: '0' },
+  });
+  const router = createRouterServer({
+    upstreamBase: () => upstreamBase,
+    authHeader: () => null,
+    store,
+    sseHub,
+    agyRunner,
+    getAgyCatalogFn: catalogFactory,
+  });
+
+  await new Promise((resolve) => router.listen(0, '127.0.0.1', resolve));
+  const gwBase = `http://127.0.0.1:${router.address().port}`;
+  sseHub.startUpstream();
+
+  const waitUntil = async (pred, timeoutMs = 4000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (pred()) return;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw new Error('Timed out waiting for condition');
+  };
+
+  try {
+    // Before first worker spawns, only upstream commands exist
+    const initialCmds = await (await fetch(`${gwBase}/api/command`)).json();
+    assert.deepEqual(initialCmds.data.map((c) => c.name), ['compact', 'review']);
+
+    // Turn 1 with chained `/plan /grill-me` and `agent: 'plan'`
+    const s1 = await (
+      await fetch(`${gwBase}/api/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-opencode-directory': 'E:/proj' },
+        body: JSON.stringify({ model: { providerID: AGY_PROVIDER_ID, id: 'gemini-4-hydrogen', variant: 'high' }, agent: 'plan' }),
+      })
+    ).json();
+    const sid1 = s1.data.id;
+    const p1 = await fetch(`${gwBase}/api/session/${sid1}/prompt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-opencode-directory': 'E:/proj' },
+      body: JSON.stringify({ id: 'msg_cmd_1', text: '  /plan /grill-me design auth', agent: 'plan' }),
+    });
+    assert.equal(p1.status, 200);
+    await waitUntil(() => {
+      const log = fs.existsSync(promptsLogFile) ? JSON.parse(fs.readFileSync(promptsLogFile, 'utf8')) : [];
+      return log.length >= 1 && !agyRunner.isRunning(sid1);
+    });
+
+    // Prompt block keeps `/plan /grill-me design auth` at byte 0 ahead of guidance & [Mode: Plan ...]
+    const log1 = JSON.parse(fs.readFileSync(promptsLogFile, 'utf8'));
+    assert.ok(log1[0].startsWith('/plan /grill-me design auth\n\n'), `Expected byte-0 chained command, got: ${log1[0].slice(0, 120)}`);
+    assert.ok(log1[0].includes('[Mode: Plan'));
+
+    // `GET /api/command` now merges persisted `agy` commands, preserving upstream `compact`
+    const mergedCmds = await (await fetch(`${gwBase}/api/command`)).json();
+    assert.equal(mergedCmds.data.filter((c) => c.name === 'compact').length, 1);
+    assert.equal(mergedCmds.data.find((c) => c.name === 'compact').description, 'OpenCode compact');
+    assert.equal(mergedCmds.data.find((c) => c.name === 'grill-me').description, '[agy-cli] Interview me to align on a plan.');
+    assert.deepEqual(mergedCmds.data.find((c) => c.name === 'boost'), {
+      name: 'boost',
+      description: '[agy-cli] Invoke the Boost multi-agent orchestrator for complex tasks.',
+      input: { hint: 'goal' },
+    });
+    assert.equal(fs.existsSync(path.join(tempDir, 'agy-commands.json')), true);
+
+    // Turn 1 via `POST /api/session/:id/command` (`/grill-me`) and `/boost` via prompt
+    const s2 = await (
+      await fetch(`${gwBase}/api/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-opencode-directory': 'E:/proj' },
+        body: JSON.stringify({ model: { providerID: AGY_PROVIDER_ID, id: 'gemini-4-hydrogen', variant: 'high' } }),
+      })
+    ).json();
+    const sid2 = s2.data.id;
+    const cmdResp = await fetch(`${gwBase}/api/session/${sid2}/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-opencode-directory': 'E:/proj' },
+      body: JSON.stringify({ name: 'grill-me', text: 'clarify api' }),
+    });
+    assert.equal(cmdResp.status, 204);
+    await waitUntil(() => {
+      const log = JSON.parse(fs.readFileSync(promptsLogFile, 'utf8'));
+      return log.length >= 2 && !agyRunner.isRunning(sid2);
+    });
+
+    const s3 = await (
+      await fetch(`${gwBase}/api/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-opencode-directory': 'E:/proj' },
+        body: JSON.stringify({ model: { providerID: AGY_PROVIDER_ID, id: 'gemini-4-hydrogen', variant: 'high' } }),
+      })
+    ).json();
+    const sid3 = s3.data.id;
+    const p3 = await fetch(`${gwBase}/api/session/${sid3}/prompt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-opencode-directory': 'E:/proj' },
+      body: JSON.stringify({ id: 'msg_cmd_3', text: '/boost fix race condition' }),
+    });
+    assert.equal(p3.status, 200);
+    await waitUntil(() => {
+      const log = JSON.parse(fs.readFileSync(promptsLogFile, 'utf8'));
+      return log.length >= 3 && !agyRunner.isRunning(sid3);
+    });
+
+    const log3 = JSON.parse(fs.readFileSync(promptsLogFile, 'utf8'));
+    assert.ok(log3[1].startsWith('/grill-me clarify api'));
+    assert.ok(log3[2].startsWith('/boost fix race condition'));
+
+    // Non-slash prompts (including leading filesystem path `/etc/hosts`) keep guidance ahead of prompt text
+    const { text: pathPrompt } = agyRunner.buildPromptBlocks(
+      { text: '/etc/hosts check' },
+      { guidancePrefix: '<openchamber_runtime_guidance>ok</openchamber_runtime_guidance>' },
+    );
+    assert.ok(pathPrompt.startsWith('<openchamber_runtime_guidance>ok</openchamber_runtime_guidance>'));
+
+    // Simulated gateway restart: new RouterStore + AgyRunner reads persisted `agy-commands.json` immediately
+    const storeRestart = new RouterStore(tempDir);
+    const sseHubRestart = new SseHub({ upstreamUrl: () => upstreamBase, authHeader: () => null });
+    const runnerRestart = new AgyRunner({ store: storeRestart, sseHub: sseHubRestart });
+    const routerRestart = createRouterServer({
+      upstreamBase: () => upstreamBase,
+      authHeader: () => null,
+      store: storeRestart,
+      sseHub: sseHubRestart,
+      agyRunner: runnerRestart,
+      getAgyCatalogFn: catalogFactory,
+    });
+    await new Promise((resolve) => routerRestart.listen(0, '127.0.0.1', resolve));
+    try {
+      const restartedCmds = await (await fetch(`http://127.0.0.1:${routerRestart.address().port}/api/command`)).json();
+      assert.equal(restartedCmds.data.some((c) => c.name === 'plan'), true);
+      assert.equal(restartedCmds.data.some((c) => c.name === 'grill-me'), true);
+      assert.equal(restartedCmds.data.some((c) => c.name === 'boost'), true);
+    } finally {
+      runnerRestart.stopAll();
+      sseHubRestart.close();
+      await new Promise((resolve) => routerRestart.close(resolve));
+    }
+  } finally {
+    agyRunner.stopAll();
+    sseHub.close();
+    await new Promise((resolve) => router.close(resolve));
+    await new Promise((resolve) => upstream.close(resolve));
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {}
+  }
+});

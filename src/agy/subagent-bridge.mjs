@@ -34,6 +34,27 @@ export function fileUriToPath(uri) {
   return trimmed;
 }
 
+/**
+ * Extract subagent creation JSON metadata from an `invoke_subagent` `GENERIC` tool result.
+ * @param {string | null | undefined} content
+ * @returns {{ conversationId: string, logAbsoluteUri?: string, workspaceUris?: string[] } | null}
+ */
+export function extractCreatedSubagentJson(content) {
+  const text = String(content || '');
+  const idx = text.indexOf('{');
+  const last = text.lastIndexOf('}');
+  if (idx < 0 || last <= idx) return null;
+  try {
+    const parsed = JSON.parse(text.slice(idx, last + 1));
+    if (parsed && typeof parsed === 'object' && typeof parsed.conversationId === 'string') {
+      return parsed;
+    }
+  } catch {
+    // Not a subagent creation JSON block
+  }
+  return null;
+}
+
 function parseJsonArgValue(val) {
   if (typeof val !== 'string') return val;
   const trimmed = val.trim();
@@ -161,6 +182,8 @@ export class AgyTranscriptTranslator {
    *   modelID?: string,
    *   directory?: string | null,
    *   emit?: (event: any) => void,
+   *   onTurnStarted?: (info: { created: number }) => void,
+   *   onSubagentDiscovered?: (info: { childSessionID: string, agyConversationId: string, agent: string, title: string, prompt: string, logUri: string | null, startedAt: number }) => void,
    * }} options
    */
   constructor(options) {
@@ -171,8 +194,10 @@ export class AgyTranscriptTranslator {
     this.directory = options.directory || null;
     this.emit = options.emit || (() => {});
     this.onTurnStarted = options.onTurnStarted;
+    this.onSubagentDiscovered = options.onSubagentDiscovered;
 
     this.processedSteps = new Set();
+    this.discoveredSubagentConvIds = new Set();
     this.messages = [];
     this.assistantMsg = null;
     this.pendingToolCalls = [];
@@ -420,6 +445,26 @@ export class AgyTranscriptTranslator {
         },
         ts,
       );
+      if (pending.name === 'invoke_subagent' && output) {
+        const created = extractCreatedSubagentJson(output);
+        if (created && !this.discoveredSubagentConvIds.has(created.conversationId)) {
+          this.discoveredSubagentConvIds.add(created.conversationId);
+          const input = pending.input && typeof pending.input === 'object' ? pending.input : {};
+          const agent = String(input.TypeName || input.agent || 'subagent');
+          const title = String(input.Role || input.description || agent || 'Subagent');
+          const prompt = String(input.Prompt || input.prompt || '');
+          const logUri = typeof created.logAbsoluteUri === 'string' ? created.logAbsoluteUri : null;
+          this.onSubagentDiscovered?.({
+            childSessionID: toChildSessionID(created.conversationId),
+            agyConversationId: created.conversationId,
+            agent,
+            title,
+            prompt,
+            logUri,
+            startedAt: pending.startedAt || ts,
+          });
+        }
+      }
     }
   }
 
@@ -515,6 +560,7 @@ export class AgySubagentWatcher {
    *   pollMs?: number,
    *   replySettleMs?: number,
    *   initialSyncedLineCount?: number,
+   *   onSubagentDiscovered?: (info: { childSessionID: string, agyConversationId: string, agent: string, title: string, prompt: string, logUri: string | null, startedAt: number }) => void,
    * }} options
    */
   constructor(options) {
@@ -527,6 +573,7 @@ export class AgySubagentWatcher {
     this.store = options.store;
     this.emit = options.emit;
     this.onComplete = options.onComplete;
+    this.onSubagentDiscovered = options.onSubagentDiscovered;
     this.pollMs = options.pollMs ?? 200;
     this.replySettleMs = options.replySettleMs ?? 500;
 
@@ -542,6 +589,11 @@ export class AgySubagentWatcher {
         if (!this._suppressEmit) this.emit(ev);
       },
       onTurnStarted: ({ created }) => this._handleTurnStarted(created),
+      onSubagentDiscovered: (info) => {
+        if (!this._suppressEmit) {
+          this.onSubagentDiscovered?.(info);
+        }
+      },
     });
     this.timer = null;
     this.replySettleTimer = null;

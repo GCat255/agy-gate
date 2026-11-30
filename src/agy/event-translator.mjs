@@ -96,6 +96,33 @@ function extractAcpToolError(update, status, outputText) {
 }
 
 /**
+ * Normalize and deduplicate slash commands emitted by `agy acp` `available_commands_update`.
+ * @param {any[]} commands
+ * @returns {Array<{ name: string, description?: string, input?: any }>}
+ */
+export function normalizeAgyCommands(commands) {
+  if (!Array.isArray(commands)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of commands) {
+    const name = String(raw?.name || '').trim().replace(/^\/+/, '');
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const entry = { name };
+    if (typeof raw?.description === 'string' && raw.description.trim()) {
+      entry.description = raw.description.trim();
+    }
+    if (raw?.input && typeof raw.input === 'object') {
+      entry.input = raw.input;
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+/**
  * Translate `agy acp` `session/update` notifications and `session/prompt` results
  * into OpenCode 2.3.2 `OpenCodeEvent` SSE events and persisted `SessionMessage.Assistant` records.
  */
@@ -115,6 +142,7 @@ export class AgyTurnTranslator {
    *   onSyncSubagents?: () => void,
    *   onSubagentWake?: (info: { recipientId: string }) => void,
    *   onSubagentKilled?: (info: { all: boolean, conversationIds: string[] }) => void,
+   *   onAvailableCommands?: (commands: any[]) => void,
    *   priorSessionTokens?: { input: number, output: number, reasoning: number, cache: { read: number, write: number } } | null,
    *   minCreated?: number,
    * }} options
@@ -133,6 +161,7 @@ export class AgyTurnTranslator {
     this.onSyncSubagents = options.onSyncSubagents;
     this.onSubagentWake = options.onSubagentWake;
     this.onSubagentKilled = options.onSubagentKilled;
+    this.onAvailableCommands = options.onAvailableCommands;
     this.priorSessionTokens = options.priorSessionTokens || emptyTokenBuckets();
 
     this.created = Math.max(Date.now(), typeof options.minCreated === 'number' ? options.minCreated : 0);
@@ -456,9 +485,16 @@ export class AgyTurnTranslator {
    */
   handleAcpUpdate(update) {
     if (!update || typeof update !== 'object' || this.finished) return;
-    this.begin();
 
     const kind = update.sessionUpdate;
+    if (kind === 'available_commands_update') {
+      if (Array.isArray(update.availableCommands)) {
+        this.onAvailableCommands?.(update.availableCommands);
+      }
+      return;
+    }
+
+    this.begin();
     if (kind === 'agent_thought_chunk') {
       const text = update.content?.type === 'text' ? update.content.text : update.content?.text;
       if (typeof text === 'string') {

@@ -931,3 +931,120 @@ test('AgyTurnTranslator preserves Model/Workspace on invoke_subagent and AgySuba
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('AgyRunner discovers nested grandchild invoke_subagent inside child transcripts and closes descendants recursively', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sub-nested-'));
+  const parentID = 'ses_nested_parent';
+  const childConv = 'conv_child_boost_1';
+  const grandchildConv = 'conv_grandchild_boost_2';
+  const childID = toChildSessionID(childConv);
+  const grandchildID = toChildSessionID(grandchildConv);
+  const childTranscript = path.join(dir, 'child.transcript.jsonl');
+  const grandchildTranscript = path.join(dir, 'grandchild.transcript.jsonl');
+
+  const events = [];
+  const store = new RouterStore(dir);
+  const runner = new AgyRunner({
+    store,
+    sseHub: { broadcast: (ev) => events.push(ev) },
+  });
+
+  try {
+    store.setSessionDirectory(parentID, 'E:/proj');
+    store.setAgyConversationId(parentID, 'conv_main_boost');
+
+    fs.writeFileSync(
+      grandchildTranscript,
+      [
+        { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-29T01:00:01Z', content: '<SYSTEM_MESSAGE>\n[Message] sender=child content=Verify race condition\n</SYSTEM_MESSAGE>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-29T01:00:02Z', model: 'gemini-4-hydrogen-high', output_tokens: 15, content: 'Grandchild verified cleanly.' },
+      ].map((l) => JSON.stringify(l)).join('\n') + '\n',
+      'utf8',
+    );
+
+    fs.writeFileSync(
+      childTranscript,
+      [
+        { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-29T01:00:00Z', content: '<SYSTEM_MESSAGE>\n[Message] sender=parent content=Run boost stage 1\n</SYSTEM_MESSAGE>' },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-11-29T01:00:01Z',
+          tool_calls: [{ id: 'call_gc_1', name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Grandchild Auditor', Prompt: 'Verify race condition' } }],
+        },
+        {
+          step_index: 2,
+          source: 'TOOL',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-11-29T01:00:01Z',
+          content: JSON.stringify({ conversationId: grandchildConv, logAbsoluteUri: `file://${grandchildTranscript.replace(/\\/g, '/')}` }),
+        },
+        {
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-11-29T01:00:03Z',
+          model: 'gemini-4-hydrogen-high',
+          output_tokens: 18,
+          content: 'Child finished after grandchild.',
+        },
+      ].map((l) => JSON.stringify(l)).join('\n') + '\n',
+      'utf8',
+    );
+
+    runner._handleSubagentDiscovered(
+      parentID,
+      'gemini-4-hydrogen-high',
+      'E:/proj',
+      {
+        childSessionID: childID,
+        agyConversationId: childConv,
+        agent: 'self',
+        title: 'Boost Worker',
+        logUri: `file://${childTranscript.replace(/\\/g, '/')}`,
+        startedAt: Date.now(),
+      },
+      null,
+    );
+
+    // Wait briefly for grandchild transcript watcher initial sync
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      const gcMsgs = store.getMessages(grandchildID);
+      if (gcMsgs.some((m) => m.type === 'assistant')) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const gcRec = store.getChildSessionRecord(grandchildID);
+    assert.ok(gcRec, 'Grandchild child-session record should be registered in store');
+    assert.equal(gcRec.parentID, childID);
+    assert.equal(gcRec.title, 'Grandchild Auditor');
+    assert.equal(gcRec.agent, 'research');
+
+    const gcMsgs = store.getMessages(grandchildID);
+    assert.ok(gcMsgs.some((m) => m.type === 'assistant' && m.content?.some((p) => p.text?.includes('Grandchild verified cleanly.'))));
+
+    assert.ok(
+      events.some((e) => e.type === 'session.created' && e.data?.sessionID === grandchildID && e.data?.parentID === childID),
+      'Expected session.created SSE event for grandchild',
+    );
+    assert.equal(
+      store.getMessages(childID).some((m) => m.type === 'synthetic'),
+      false,
+      'Nested grandchild completion must not inject synthetic messages into child store',
+    );
+
+    assert.equal(runner.childWatchers.has(childID), true);
+    assert.equal(runner.childWatchers.has(grandchildID), true);
+    runner.closeWatchersForParent(parentID);
+    assert.equal(runner.childWatchers.has(childID), false);
+    assert.equal(runner.childWatchers.has(grandchildID), false);
+  } finally {
+    runner.stopAll();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

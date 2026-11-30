@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isUntitledSessionTitle } from '../agy/session-title.mjs';
+import { normalizeAgyCommands } from '../agy/event-translator.mjs';
 
 const EXT_MIME_MAP = new Map([
   ['.png', 'image/png'],
@@ -108,11 +109,14 @@ export class RouterStore {
   constructor(dataDir) {
     this.dataDir = dataDir;
     this.sessionsDir = path.join(dataDir, 'sessions');
+    this.agyCommandsPath = path.join(dataDir, 'agy-commands.json');
     fs.mkdirSync(this.sessionsDir, { recursive: true });
     /** @type {Map<string, any>} */
     this.cache = new Map();
     /** @type {Set<string>} */
     this.childIds = new Set();
+    /** @type {Array<{ name: string, description?: string, input?: any }>} */
+    this.agyCommands = this._loadAgyCommands();
     try {
       for (const name of fs.readdirSync(this.sessionsDir)) {
         if (name.startsWith('agy_sub_') && name.endsWith('.json')) {
@@ -800,5 +804,39 @@ export class RouterStore {
       cursor.next = encodeMessageCursor(slice[slice.length - 1].id, effectiveOrder, 'next');
     }
     return { data: slice, cursor };
+  }
+
+  _loadAgyCommands() {
+    if (!fs.existsSync(this.agyCommandsPath)) return [];
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.agyCommandsPath, 'utf8'));
+      return normalizeAgyCommands(raw);
+    } catch {
+      return [];
+    }
+  }
+
+  /** @returns {Array<{ name: string, description?: string, input?: any }>} */
+  getAgyCommands() {
+    return this.agyCommands.map((cmd) => ({ ...cmd }));
+  }
+
+  /**
+   * Persist cached `agy-cli` slash commands atomically so `/` autocomplete works before any worker spawns.
+   * @param {any[]} commands
+   * @returns {Array<{ name: string, description?: string, input?: any }>}
+   */
+  setAgyCommands(commands) {
+    const normalized = normalizeAgyCommands(commands);
+    if (normalized.length === 0) return this.getAgyCommands();
+    this.agyCommands = normalized;
+    try {
+      const tmp = `${this.agyCommandsPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(normalized, null, 2), 'utf8');
+      fs.renameSync(tmp, this.agyCommandsPath);
+    } catch {
+      // Ignore persistence errors; in-memory cache stays valid
+    }
+    return this.getAgyCommands();
   }
 }

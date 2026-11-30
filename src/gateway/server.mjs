@@ -297,6 +297,68 @@ export function createRouterServer(deps) {
         return;
       }
 
+      // 3b. Slash Command Merging (`opencode` + cached/live `agy-cli` commands)
+      if (method === 'GET' && pathname === '/api/command') {
+        const up = await fetchUpstream({
+          upstreamBase: deps.upstreamBase(),
+          authHeader: expectedAuth,
+          req,
+          method,
+          pathAndQuery,
+        });
+        const text = await up.text();
+        if (!up.ok) {
+          res.writeHead(up.status, { 'Content-Type': up.headers.get('content-type') || 'application/json' });
+          res.end(text);
+          return;
+        }
+        let json;
+        try {
+          json = JSON.parse(text);
+        } catch {
+          res.writeHead(up.status, { 'Content-Type': up.headers.get('content-type') || 'application/json' });
+          res.end(text);
+          return;
+        }
+        const existing = Array.isArray(json) ? json : Array.isArray(json?.data) ? json.data : null;
+        if (!existing) {
+          sendJson(res, up.status, json);
+          return;
+        }
+        const merged = [...existing];
+        const seenNames = new Set(
+          existing
+            .map((cmd) => String(cmd?.name || '').trim().replace(/^\/+/, '').toLowerCase())
+            .filter(Boolean),
+        );
+        const rawAgy = deps.agyRunner?.getAvailableCommands?.();
+        const agyCommands = Array.isArray(rawAgy) && rawAgy.length > 0
+          ? rawAgy
+          : (deps.store?.getAgyCommands?.() ?? []);
+        for (const cmd of agyCommands) {
+          const name = String(cmd?.name || '').trim().replace(/^\/+/, '');
+          const key = name.toLowerCase();
+          if (!key || seenNames.has(key)) continue;
+          seenNames.add(key);
+          const rawDesc = typeof cmd?.description === 'string' ? cmd.description.trim() : '';
+          const description = rawDesc
+            ? (rawDesc.startsWith('[agy-cli]') ? rawDesc : `[agy-cli] ${rawDesc}`)
+            : '[agy-cli]';
+          merged.push({
+            name,
+            description,
+            ...(cmd?.input && typeof cmd.input === 'object' ? { input: cmd.input } : {}),
+          });
+        }
+        if (Array.isArray(json)) {
+          sendJson(res, up.status, merged);
+        } else {
+          json.data = merged;
+          sendJson(res, up.status, json);
+        }
+        return;
+      }
+
       // 4. Stateless Experimental Text Generation (Small Model / Session Assist)
       if (method === 'POST' && pathname === '/api/experimental/generate/text') {
         const bodyBuf = await readBodyBuffer(req);

@@ -582,3 +582,28 @@ test('AgyTurnTranslator buffers ⚠ prefix, suppresses 401 on retry, flushes ben
   assert.equal(trEx.authErrorDetected, true);
   assert.ok(finalMsg.content.some((p) => p.type === 'text' && p.text.includes('UNAUTHENTICATED (code 401)')));
 });
+
+test('AgyTurnTranslator handles available_commands_update without calling begin()', () => {
+  const events = [];
+  const captured = [];
+  const tr = new AgyTurnTranslator({
+    sessionID: 'ses_cmds',
+    assistantMessageID: 'msg_cmds_1',
+    modelID: 'gemini-4-hydrogen-high',
+    emit: (ev) => events.push(ev),
+    onAvailableCommands: (cmds) => captured.push(cmds),
+  });
+
+  tr.handleAcpUpdate({
+    sessionUpdate: 'available_commands_update',
+    availableCommands: [
+      { name: 'grill-me', description: 'Interview me to align on a plan.' },
+      { name: 'boost', description: 'Invoke the Boost multi-agent orchestrator.' },
+    ],
+  });
+
+  assert.equal(tr.started, false);
+  assert.equal(events.length, 0);
+  assert.equal(captured.length, 1);
+  assert.deepEqual(captured[0].map((c) => c.name), ['grill-me', 'boost']);
+});

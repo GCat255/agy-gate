@@ -13,11 +13,13 @@ import {
 import {
   AgyTurnTranslator,
   isTransientAgyAuthErrorText,
+  normalizeAgyCommands,
   normalizeUsageBuckets,
 } from './event-translator.mjs';
 import {
   AgySubagentWatcher,
   buildSubagentCompletionSynthetic,
+  extractCreatedSubagentJson,
   fileUriToPath,
   isAgyChildSessionID,
   readTranscriptLines,
@@ -117,22 +119,6 @@ function tryReadLocalImageFile(uriOrPath, fallbackName, explicitMime) {
   }
 }
 
-function extractCreatedSubagentJson(content) {
-  const text = String(content || '');
-  const idx = text.indexOf('{');
-  const last = text.lastIndexOf('}');
-  if (idx < 0 || last <= idx) return null;
-  try {
-    const parsed = JSON.parse(text.slice(idx, last + 1));
-    if (parsed && typeof parsed === 'object' && typeof parsed.conversationId === 'string') {
-      return parsed;
-    }
-  } catch {
-    // Not a subagent creation JSON block
-  }
-  return null;
-}
-
 function extractCheckpointSummary(content) {
   const raw = String(content || '').trim();
   if (!raw) return '';
@@ -215,7 +201,33 @@ export class AgyRunner {
     this.pendingTurnQueue = new Map();
     /** @type {Set<AbortController>} */
     this.autoTitleControllers = new Set();
+    /** @type {Array<{ name: string, description?: string, input?: any }>} */
+    this.availableCommands = typeof this.store?.getAgyCommands === 'function' ? this.store.getAgyCommands() : [];
     this.seq = 0;
+  }
+
+  /** @param {any[]} commands */
+  _recordAvailableCommands(commands) {
+    if (!Array.isArray(commands) || commands.length === 0) return;
+    if (typeof this.store?.setAgyCommands === 'function') {
+      this.availableCommands = this.store.setAgyCommands(commands);
+      return;
+    }
+    const normalized = normalizeAgyCommands(commands);
+    if (normalized.length > 0) {
+      this.availableCommands = normalized;
+    }
+  }
+
+  /** @returns {Array<{ name: string, description?: string, input?: any }>} */
+  getAvailableCommands() {
+    if (this.availableCommands.length > 0) {
+      return this.availableCommands.map((cmd) => ({ ...cmd }));
+    }
+    if (typeof this.store?.getAgyCommands === 'function') {
+      return this.store.getAgyCommands();
+    }
+    return [];
   }
 
   /** @param {string} sessionID */
@@ -569,20 +581,19 @@ export class AgyRunner {
 
     const parentConversationId =
       rec.parentConversationId || this.store.getSession(parentSessionID)?.agyConversationId || '';
-    const watcher = new AgySubagentWatcher({
+    const effectiveParentSessionID = rec.parentID || parentSessionID;
+    const watcher = this._registerChildSessionWatcher({
       childSessionID,
-      parentSessionID: rec.parentID || parentSessionID,
+      parentSessionID: effectiveParentSessionID,
       parentConversationId,
       agent: rec.agent || 'subagent',
       title: rec.title || rec.agent || 'Subagent',
       modelID: rec.model?.id || 'agy-subagent',
       directory: rec.directory || null,
       transcriptPath,
-      store: this.store,
-      emit: (ev) => this.sseHub.broadcast(ev),
       initialSyncedLineCount: rec.lastSyncedLineCount ?? 0,
+      notifyParentOnComplete: false,
     });
-    this.childWatchers.set(childSessionID, { watcher, parentSessionID: rec.parentID || parentSessionID });
     watcher.resume();
   }
 
@@ -651,22 +662,112 @@ export class AgyRunner {
     });
   }
 
+  /**
+   * Create, register, and wire an `AgySubagentWatcher` for either a direct child
+   * subagent or a nested grandchild subagent spawned inside another subagent.
+   */
+  _registerChildSessionWatcher({
+    childSessionID,
+    parentSessionID,
+    parentConversationId,
+    agent,
+    title,
+    modelID,
+    directory,
+    transcriptPath,
+    worker = null,
+    initialSyncedLineCount = 0,
+    notifyParentOnComplete = false,
+  }) {
+    const loc = directory ? { location: { directory } } : {};
+    const watcher = new AgySubagentWatcher({
+      childSessionID,
+      parentSessionID,
+      parentConversationId,
+      agent,
+      title,
+      modelID,
+      directory,
+      transcriptPath,
+      store: this.store,
+      emit: (ev) => this.sseHub.broadcast(ev),
+      initialSyncedLineCount,
+      onSubagentDiscovered: (nestedInfo) => {
+        this._handleSubagentDiscovered(childSessionID, modelID, directory, nestedInfo, null);
+      },
+      ...(notifyParentOnComplete
+        ? {
+            onComplete: ({ childSessionID: cid, state, output }) => {
+              const activeTranslator = worker?.turn?.translator || this.workers.get(parentSessionID)?.turn?.translator;
+              if (activeTranslator && activeTranslator.resolveSubagent(cid, { state, output })) {
+                return;
+              }
+              const syn = buildSubagentCompletionSynthetic({
+                childSessionID: cid,
+                agent,
+                title,
+                state,
+                output,
+              });
+              this.store.upsertMessage(parentSessionID, syn);
+              const now = Date.now();
+              this.sseHub.broadcast({
+                type: 'session.inbox.enqueued',
+                created: now,
+                ...loc,
+                data: {
+                  sessionID: parentSessionID,
+                  inboxID: syn.id,
+                  item: {
+                    type: 'synthetic',
+                    payload: {
+                      text: syn.text,
+                      ...(syn.description ? { description: syn.description } : {}),
+                      metadata: syn.metadata,
+                    },
+                  },
+                },
+              });
+              this.sseHub.broadcast({
+                type: 'session.inbox.delivered',
+                created: now,
+                ...loc,
+                data: { sessionID: parentSessionID, inboxID: syn.id },
+              });
+            },
+          }
+        : {}),
+    });
+    this.childWatchers.set(childSessionID, { watcher, parentSessionID });
+    return watcher;
+  }
+
   _handleSubagentDiscovered(parentSessionID, parentModelID, cwd, info, worker) {
-    const parentState = this.store.getSession(parentSessionID);
+    const childSessionID = info.childSessionID;
+    if (!childSessionID) return;
+    if (this.childWatchers.has(childSessionID) || this.store.getChildSessionRecord(childSessionID)) {
+      return;
+    }
+
+    const isNested = isAgyChildSessionID(parentSessionID);
+    const parentState = isNested
+      ? (this.store.getChildSessionRecord(parentSessionID) || this.store.getSession(parentSessionID))
+      : this.store.getSession(parentSessionID);
     const childDir = parentState?.directory || cwd;
     const projectID = parentState?.projectID || 'project_default';
-    const childSessionID = info.childSessionID;
     const modelRef = { providerID: AGY_PROVIDER_ID, id: parentModelID };
 
     const transcriptPath = fileUriToPath(info.logUri);
     const parentConversationId = parentState?.agyConversationId || '';
+    const agent = info.agent || 'subagent';
+    const title = info.title || agent || 'Subagent';
     this.store.createChildSession({
       sessionID: childSessionID,
       parentID: parentSessionID,
       projectID,
       directory: childDir,
-      title: info.title || info.agent || 'Subagent',
-      agent: info.agent || 'subagent',
+      title,
+      agent,
       model: modelRef,
       agyConversationId: info.agyConversationId,
       parentConversationId,
@@ -683,8 +784,8 @@ export class AgyRunner {
         sessionID: childSessionID,
         parentID: parentSessionID,
         projectID,
-        title: info.title || info.agent || 'Subagent',
-        agent: info.agent || 'subagent',
+        title,
+        agent,
         model: modelRef,
       },
     });
@@ -695,58 +796,18 @@ export class AgyRunner {
       data: { sessionID: childSessionID },
     });
 
-    const watcher = new AgySubagentWatcher({
+    const watcher = this._registerChildSessionWatcher({
       childSessionID,
       parentSessionID,
       parentConversationId,
-      agent: info.agent || 'subagent',
-      title: info.title || info.agent || 'Subagent',
+      agent,
+      title,
       modelID: parentModelID,
       directory: childDir,
       transcriptPath,
-      store: this.store,
-      emit: (ev) => this.sseHub.broadcast(ev),
-      onComplete: ({ childSessionID: cid, state, output }) => {
-        const activeTranslator = worker?.turn?.translator || this.workers.get(parentSessionID)?.turn?.translator;
-        if (activeTranslator && activeTranslator.resolveSubagent(cid, { state, output })) {
-          return;
-        }
-        const syn = buildSubagentCompletionSynthetic({
-          childSessionID: cid,
-          agent: info.agent,
-          title: info.title,
-          state,
-          output,
-        });
-        this.store.upsertMessage(parentSessionID, syn);
-        const now = Date.now();
-        this.sseHub.broadcast({
-          type: 'session.inbox.enqueued',
-          created: now,
-          ...loc,
-          data: {
-            sessionID: parentSessionID,
-            inboxID: syn.id,
-            item: {
-              type: 'synthetic',
-              payload: {
-                text: syn.text,
-                ...(syn.description ? { description: syn.description } : {}),
-                metadata: syn.metadata,
-              },
-            },
-          },
-        });
-        this.sseHub.broadcast({
-          type: 'session.inbox.delivered',
-          created: now,
-          ...loc,
-          data: { sessionID: parentSessionID, inboxID: syn.id },
-        });
-      },
+      worker,
+      notifyParentOnComplete: !isNested,
     });
-
-    this.childWatchers.set(childSessionID, { watcher, parentSessionID });
     watcher.start();
   }
 
@@ -756,7 +817,14 @@ export class AgyRunner {
    * @param {{ syntheticTexts?: string[], guidancePrefix?: string | null, handoverContext?: string | null, agent?: string, allowImages?: boolean }} [options]
    */
   buildPromptBlocks(payload, options = {}) {
+    const base = String(payload?.text || '').trim();
+    // Leading `agy` slash commands (`/grill-me`, `/plan /grill-me`, `/boost`) must appear at byte 0
+    // so `agy acp` parses them before injected OpenChamber guidance, plan-mode wrapper, or handover context.
+    const isLeadingSlashCommand = /^\/[a-zA-Z0-9][a-zA-Z0-9._:-]*(?=\s|$)/.test(base);
     const sections = [];
+    if (base && isLeadingSlashCommand) {
+      sections.push(base);
+    }
     if (options.guidancePrefix) {
       sections.push(options.guidancePrefix);
     }
@@ -779,8 +847,9 @@ export class AgyRunner {
       if (skillText) sections.push(skillText);
     }
 
-    const base = String(payload?.text || '').trim();
-    if (base) sections.push(base);
+    if (base && !isLeadingSlashCommand) {
+      sections.push(base);
+    }
 
     const allowImages = options.allowImages !== false;
     const files = Array.isArray(payload?.files) ? payload.files : [];
@@ -1078,9 +1147,14 @@ export class AgyRunner {
           : buildDefaultPermissionRejectResult(params);
       },
       onNotification: (method, params) => {
-        if (method !== 'session/update' || !worker?.turn) return;
+        if (method !== 'session/update') return;
         const update = params?.update;
         if (!update) return;
+        if (update.sessionUpdate === 'available_commands_update') {
+          this._recordAvailableCommands(update.availableCommands);
+          return;
+        }
+        if (!worker?.turn) return;
         worker.turn.translator.handleAcpUpdate(update);
       },
       onClose: ({ code, stderr }) => {
@@ -1625,6 +1699,7 @@ export class AgyRunner {
       },
       onSubagentWake: ({ recipientId }) => this.wakeSubagentWatcher(sessionID, recipientId),
       onSubagentKilled: (killInfo) => this.handleSubagentKill(sessionID, killInfo),
+      onAvailableCommands: (commands) => this._recordAvailableCommands(commands),
     });
 
     const startingEntry = { translator, directory, aborted: false, steerAbort: false, client: null };
@@ -2423,10 +2498,17 @@ export class AgyRunner {
 
   /** @param {string} sessionID */
   closeWatchersForParent(sessionID) {
-    for (const [cid, entry] of [...this.childWatchers.entries()]) {
-      if (entry.parentSessionID === sessionID) {
+    const queue = [sessionID];
+    const visited = new Set();
+    while (queue.length > 0) {
+      const parentID = queue.shift();
+      if (!parentID || visited.has(parentID)) continue;
+      visited.add(parentID);
+      for (const [cid, entry] of [...this.childWatchers.entries()]) {
+        if (entry.parentSessionID !== parentID) continue;
         entry.watcher.close('cancelled', 'Parent session deleted');
         this.childWatchers.delete(cid);
+        queue.push(cid);
       }
     }
   }
