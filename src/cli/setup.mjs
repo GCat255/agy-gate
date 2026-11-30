@@ -317,8 +317,8 @@ export async function runSetup(options = {}) {
   if (!realOpenCode) warnings.push('未检测到原生 opencode 可执行文件（可运行 npm i -g @opencode/cli 或执行官网安装脚本）');
   if (!openChamberWebRoot) warnings.push('未检测到 @openchamber/web（可运行 npm i -g @openchamber/web）');
   if (!agyBin) warnings.push('未检测到 agy（agy-cli），请先安装 Antigravity CLI 并完成登录');
-  if (!uninstall && agyBin && steps.agyFast && !steps.agyFast.status?.healthy) {
-    warnings.push('未启用 agy-fast 加速插件（可运行 agy-gate setup --install-deps 自动安装推荐配置）');
+  if (!uninstall && agyBin && steps.agyFast && !steps.agyFast.status?.installed) {
+    warnings.push('未安装 agy-fast 加速插件（可运行 agy-gate setup --install-deps 或在 occ 中开启）');
   }
 
   let quotaAuth = { connected: false, email: null };
@@ -382,9 +382,11 @@ export function formatSetupReport(result) {
     const af = result.steps.agyFast.status;
     const afSummary = af?.healthy
       ? `已启用 v${af.version || '?'} (${af.toolLoading}, edits=${af.editsFormat})`
-      : result.steps.agyFast.action === 'not-installed'
-        ? '未安装（可运行 agy-gate setup --install-deps 自动安装）'
-        : result.steps.agyFast.action;
+      : af?.installed && !af?.enabled
+        ? `已关闭 v${af.version || '?'}（可在 occ 菜单开启）`
+        : result.steps.agyFast.action === 'not-installed'
+          ? '未安装（可运行 agy-gate setup --install-deps 自动安装）'
+          : result.steps.agyFast.action;
     lines.push(`  Agy Fast 加速:    ${afSummary}`);
   }
   lines.push(

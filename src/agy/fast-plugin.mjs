@@ -46,6 +46,22 @@ function readJsonSafe(filePath) {
   }
 }
 
+function writeJsonAtomic(filePath, value) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+function buildAgyPluginEnv(env = process.env) {
+  const childEnv = { ...env };
+  const override = env.AGY_ROUTER_HOME_DIR?.trim() || env.GEMINI_HOME?.trim();
+  if (override) {
+    childEnv.GEMINI_HOME = path.resolve(override);
+  }
+  return childEnv;
+}
+
 function previewList(items, maxItems = 3) {
   const list = items.filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim());
   if (list.length === 0) return '';
@@ -175,6 +191,13 @@ export function summarizeAgyFastTool(toolName, args = {}) {
   };
 }
 
+export function resolveDefaultGeminiHome(env = process.env) {
+  const home = process.platform === 'win32'
+    ? (env.USERPROFILE?.trim() || env.HOME?.trim() || os.homedir())
+    : (env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir());
+  return path.join(home, '.gemini');
+}
+
 /**
  * Resolve Gemini / Antigravity CLI home directory (`AGY_ROUTER_HOME_DIR` -> `GEMINI_HOME` -> `~/.gemini`).
  * @param {NodeJS.ProcessEnv} [env]
@@ -182,10 +205,13 @@ export function summarizeAgyFastTool(toolName, args = {}) {
 export function resolveGeminiHome(env = process.env) {
   const override = env.AGY_ROUTER_HOME_DIR?.trim() || env.GEMINI_HOME?.trim();
   if (override) return path.resolve(override);
-  const home = process.platform === 'win32'
-    ? (env.USERPROFILE?.trim() || env.HOME?.trim() || os.homedir())
-    : (env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir());
-  return path.join(home, '.gemini');
+  return resolveDefaultGeminiHome(env);
+}
+
+function isSameDirPath(a, b) {
+  const pa = path.resolve(a);
+  const pb = path.resolve(b);
+  return process.platform === 'win32' ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
 }
 
 /**
@@ -266,25 +292,84 @@ export function inspectAgyFastPlugin(options = {}) {
 }
 
 /**
- * Ensure `agy-fast` is enabled (and optionally installed with recommended eager/auto flags during `setup`).
- * @param {{ env?: NodeJS.ProcessEnv, installIfMissing?: boolean, dryRun?: boolean }} [options]
+ * Enable or disable the global `agy-fast` plugin via `agy plugin`, falling back to `config.json`.
+ * @param {boolean} enabled
+ * @param {{ env?: NodeJS.ProcessEnv, dryRun?: boolean, agyBin?: string | null, useCli?: boolean }} [options]
+ */
+export function setAgyFastEnabled(enabled, options = {}) {
+  const target = Boolean(enabled);
+  const env = options.env || process.env;
+  const geminiHome = resolveGeminiHome(env);
+  const before = inspectAgyFastPlugin({ env, probeRipgrep: false });
+
+  if (!before.installed) {
+    return {
+      ok: !target,
+      action: 'not-installed',
+      ...(target ? { error: '未安装 agy-fast 加速插件。' } : {}),
+      status: before,
+    };
+  }
+
+  if (options.dryRun) {
+    return { ok: true, action: 'dry-run', status: before };
+  }
+
+  const agyBin = options.agyBin !== undefined ? options.agyBin : resolveAgyBinary(env);
+  const defaultHome = resolveDefaultGeminiHome(env);
+  // `agy.exe plugin` ignores GEMINI_HOME on Windows, so only invoke CLI for the default ~/.gemini home.
+  const canUseCli = options.useCli !== false && Boolean(agyBin) && (options.agyBin !== undefined || isSameDirPath(geminiHome, defaultHome));
+  if (canUseCli) {
+    const spec = buildSpawnSpec(agyBin, ['plugin', target ? 'enable' : 'disable', AGY_FAST_PLUGIN_NAME]);
+    spawnSync(spec.command, spec.args, {
+      encoding: 'utf8',
+      timeout: 10_000,
+      windowsHide: true,
+      env: buildAgyPluginEnv(env),
+    });
+  }
+
+  let after = inspectAgyFastPlugin({ env, probeRipgrep: false });
+  if (after.enabled !== target) {
+    const cfgPath = path.join(geminiHome, 'config', 'config.json');
+    const existing = readJsonSafe(cfgPath) || {};
+    const prevPlugins = existing.plugins && typeof existing.plugins === 'object' && !Array.isArray(existing.plugins)
+      ? { ...existing.plugins }
+      : {};
+    const prevEntry = prevPlugins[AGY_FAST_PLUGIN_NAME] && typeof prevPlugins[AGY_FAST_PLUGIN_NAME] === 'object' && !Array.isArray(prevPlugins[AGY_FAST_PLUGIN_NAME])
+      ? { ...prevPlugins[AGY_FAST_PLUGIN_NAME] }
+      : {};
+    prevPlugins[AGY_FAST_PLUGIN_NAME] = { ...prevEntry, enabled: target };
+    writeJsonAtomic(cfgPath, { ...existing, plugins: prevPlugins });
+    after = inspectAgyFastPlugin({ env, probeRipgrep: false });
+  }
+
+  const ok = after.enabled === target;
+  const action = before.enabled === target ? 'unchanged' : (target ? 'enabled' : 'disabled');
+  return {
+    ok,
+    action,
+    ...(ok ? {} : { error: `切换 agy-fast ${target ? '开启' : '关闭'}未生效。` }),
+    status: after,
+  };
+}
+
+/**
+ * Ensure `agy-fast` is inspected (and optionally installed or enabled during `setup`).
+ * Respects an existing user-disabled state unless `forceEnable` is explicitly set.
+ * @param {{ env?: NodeJS.ProcessEnv, installIfMissing?: boolean, forceEnable?: boolean, dryRun?: boolean, agyBin?: string | null }} [options]
  */
 export function ensureAgyFastPlugin(options = {}) {
   const env = options.env || process.env;
   const before = inspectAgyFastPlugin({ env, probeRipgrep: false });
-  const agyBin = resolveAgyBinary(env);
+  const agyBin = options.agyBin !== undefined ? options.agyBin : resolveAgyBinary(env);
 
   if (before.installed) {
-    if (!before.enabled && agyBin && !options.dryRun) {
-      const spec = buildSpawnSpec(agyBin, ['plugin', 'enable', AGY_FAST_PLUGIN_NAME]);
-      spawnSync(spec.command, spec.args, {
-        encoding: 'utf8',
-        timeout: 10_000,
-        windowsHide: true,
-        env,
-      });
-      const after = inspectAgyFastPlugin({ env, probeRipgrep: false });
-      return { ok: true, action: after.enabled ? 'enabled' : 'unchanged', status: after };
+    if (!before.enabled) {
+      if (!options.forceEnable) {
+        return { ok: true, action: 'disabled', status: before };
+      }
+      return setAgyFastEnabled(true, { env, dryRun: options.dryRun, agyBin });
     }
     return { ok: true, action: 'unchanged', status: before };
   }

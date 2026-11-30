@@ -9,6 +9,11 @@ import {
   resolveRouterBinary,
   runSetup,
 } from '../cli/setup.mjs';
+import {
+  ensureAgyFastPlugin,
+  inspectAgyFastPlugin,
+  setAgyFastEnabled,
+} from '../agy/fast-plugin.mjs';
 import { ALT_SCREEN, SPIN, drawScreen, style } from './render.mjs';
 import {
   PKG_OPENCODE,
@@ -52,6 +57,7 @@ const S = {
   ocLocal: null,
   agyLocal: null,
   routerMode: 'native',
+  agyFast: null,
   quotaAuth: { connected: false, email: null },
   quotaHealth: null,
   latest: { openchamber: null, opencode: null },
@@ -157,50 +163,108 @@ function quotaSummary(routerAvailable = fs.existsSync(ROUTER_BIN)) {
 }
 
 function menuRows() {
-  const running = S.state === 'running';
-  const inst = S.instances[0];
-  const routerAvailable = fs.existsSync(ROUTER_BIN);
+  return buildMenuRows(S, { routerAvailable: fs.existsSync(ROUTER_BIN) });
+}
+
+export function agyFastSummary(state) {
+  const af = state.agyFast;
+  if (!af) return '检查中…';
+  if (!af.installed) return state.agyLocal ? '未安装 · Enter 安装' : '未安装（缺 agy）';
+  const ver = af.version ? `v${af.version}` : '';
+  if (!af.enabled) return ver ? `已关闭 · ${ver}` : '已关闭';
+  const warn = af.healthy ? '' : '（不完整）';
+  return ver ? `已开启${warn} · ${ver}` : `已开启${warn}`;
+}
+
+export function updatesSummary(state) {
+  const parts = [];
+  if (state.latestState === 'ok') {
+    if (state.latest.opencode && state.ocLocal && cmpVer(state.latest.opencode, state.ocLocal) > 0) {
+      parts.push(`opencode ${state.ocLocal}→${state.latest.opencode}`);
+    }
+    if (state.latest.openchamber && state.obLocal && cmpVer(state.latest.openchamber, state.obLocal) > 0) {
+      parts.push(`openchamber ${state.obLocal}→${state.latest.openchamber}`);
+    }
+  }
+  const sync = state.syncInfo;
+  if (sync?.state === 'behind' && sync.behind > 0) {
+    parts.push(`仓库 +${sync.behind}`);
+  }
+  if (parts.length > 0) return `有更新：${parts.join(' · ')}`;
+  if (sync?.state === 'dirty') return `仓库有 ${sync.dirtyCount} 处改动`;
+  if (sync?.state === 'diverged') return '仓库分支分叉';
+  if (state.latestState === 'pending' || state.syncState === 'pending') return '检查中…';
+  if (state.latestState !== 'ok' && sync?.state === 'offline') return '离线';
+  return '已是最新';
+}
+
+export function configSummary(state, routerAvailable = true) {
+  if (!routerAvailable) return '未找到 agy-gate';
+  if (!state.quotaAuth?.connected) return '用量未授权';
+  const h = state.quotaHealth;
+  if (!h) return `已授权（${state.quotaAuth.email || 'Google'}）`;
+  if (h.status === 'unregistered') return '⚠ 扩展未启用';
+  if (h.status === 'op-unmounted') return '⚠ 扩展需重启生效';
+  if (h.status === 'op-error' || h.status === 'direct-error') return '✗ 用量查询异常';
+  if (h.status === 'op-ok') {
+    const win = formatQuotaWindowsSummary(h.op?.windows);
+    return win ? `用量正常 · ${win}` : '用量正常';
+  }
+  if (h.status === 'direct-ok') {
+    const win = formatQuotaWindowsSummary(h.direct?.windows);
+    return win ? `授权有效 · ${win}` : '授权有效';
+  }
+  if (h.status === 'ready-stopped') return '授权与扩展就绪';
+  return `已授权（${state.quotaAuth.email || 'Google'}）`;
+}
+
+/**
+ * Build the compact 6-row top-level menu for `occ`.
+ * @param {any} state
+ * @param {{ routerAvailable?: boolean }} [options]
+ */
+export function buildMenuRows(state, { routerAvailable = true } = {}) {
+  const running = state.state === 'running';
+  const stopped = state.state === 'stopped';
+  const inst = state.instances?.[0];
+
+  const serviceRow = stopped
+    ? {
+        id: 'start',
+        label: '启动服务',
+        right: `已停止 · ${baseUrl(state.port)}`,
+        enabled: true,
+      }
+    : {
+        id: 'service',
+        label: '服务控制',
+        right: running
+          ? (state.instances.length > 1
+            ? `运行中 · ${state.instances.length} 实例 · ${baseUrl(state.port)}`
+            : `运行中 · ${baseUrl(state.port)} · PID ${inst?.pid ?? '?'}`)
+          : '状态未知 · Enter 选择操作',
+        enabled: true,
+      };
+
   const routerRight = !routerAvailable
-    ? '未找到 agy-gate 垫片'
-    : S.routerMode === 'router'
-      ? '已启用分流网关（OpenCode + agy-cli）'
-      : S.routerMode === 'custom'
-        ? '自定义二进制（Enter 切换至分流网关）'
-        : '原生 OpenCode（Enter 切换至分流网关）';
+    ? '未找到 agy-gate'
+    : state.routerMode === 'router'
+      ? '分流网关'
+      : state.routerMode === 'custom'
+        ? '自定义（Enter 切为网关）'
+        : '原生 OpenCode';
+
   return [
-    {
-      id: 'start',
-      label: '启动服务',
-      right: running ? `运行中 · ${baseUrl(S.port)}` : `已停止 · 将启动 ${baseUrl(S.port)}`,
-      enabled: !running,
-    },
-    {
-      id: 'stop',
-      label: '停止服务',
-      right: running ? `实例 ${S.instances.length} · PID ${inst?.pid ?? '?'}` : '已停止 · 无实例',
-      enabled: running,
-    },
-    {
-      id: 'restart',
-      label: '重启服务',
-      right: running ? `停止并重启 ${baseUrl(S.port)}` : '已停止 · 无实例',
-      enabled: running,
-    },
-    { id: 'upgrade', label: '升级', right: upgradeSummary(), enabled: true },
-    { id: 'sync', label: '同步更新', right: syncSummary(), enabled: true },
+    serviceRow,
     { id: 'router', label: '引擎入口', right: routerRight, enabled: routerAvailable },
     {
-      id: 'quota',
-      label: 'Agy 用量授权',
-      right: quotaSummary(routerAvailable),
-      enabled: routerAvailable,
+      id: 'agy-fast',
+      label: 'Agy Fast',
+      right: agyFastSummary(state),
+      enabled: Boolean(state.agyFast?.installed || state.agyLocal),
     },
-    {
-      id: 'setup',
-      label: '一键配置',
-      right: '绑定分流网关 · 注册 agy-quota 扩展与 MCP',
-      enabled: true,
-    },
+    { id: 'updates', label: '更新与同步', right: updatesSummary(state), enabled: true },
+    { id: 'config', label: '配置与授权', right: configSummary(state, routerAvailable), enabled: true },
     { id: 'quit', label: '退出', right: '', enabled: true },
   ];
 }
@@ -243,9 +307,18 @@ function startKeys() {
   process.stdin.setRawMode(true);
   process.stdin.resume();
   process.stdin.setEncoding('utf8');
+  const tokens = [...KEYMAP.keys()].sort((a, b) => b.length - a.length);
   process.stdin.on('data', (data) => {
-    const key = KEYMAP.get(data);
-    if (key) pushKey(key);
+    let rest = data;
+    while (rest.length > 0) {
+      const matched = tokens.find((tok) => rest.startsWith(tok));
+      if (matched) {
+        pushKey(KEYMAP.get(matched));
+        rest = rest.slice(matched.length);
+      } else {
+        rest = rest.slice(1);
+      }
+    }
   });
 }
 
@@ -354,29 +427,6 @@ async function actionRestart() {
   const ok = await restartServiceWithSpinner('停止服务…', '重启服务…');
   stopSpin(ok ? style.ok(`已重启 ${baseUrl(S.port)}`) : style.err(`重启超时（30s）。日志：${logPath(S.port)}`));
   draw();
-}
-
-async function chooseComponent() {
-  const rows = [];
-  for (const component of ['opencode', 'openchamber']) {
-    const local = currentVersionOf(component);
-    const latest = S.latest[component];
-    let right;
-    if (!latest) right = `当前 ${local ?? '?'} · 版本未获取（离线）`;
-    else if (local && cmpVer(latest, local) > 0) right = `当前 ${local} · 最新 ${latest}`;
-    else right = `当前 ${local ?? '?'} · 已是最新`;
-    const prev = previousVersionOf(component);
-    if (prev && prev !== local) right += ` · 可回滚 ${prev}`;
-    rows.push({ id: component, label: componentLabel(component), right });
-  }
-  const agyBin = resolveAgyBinary(process.env);
-  rows.push({
-    id: 'agy',
-    label: 'agy-cli',
-    right: agyBin ? `当前 ${S.agyLocal ?? '?'} · 通过 agy update 升级` : '未找到 agy',
-    enabled: Boolean(agyBin),
-  });
-  return pick('选择要调整的组件', rows);
 }
 
 async function chooseVersion(component) {
@@ -857,24 +907,171 @@ async function actionSync() {
   draw();
 }
 
-async function actionUpgrade() {
-  const component = await chooseComponent();
-  if (!component) {
+function componentUpgradeRow(component) {
+  const local = currentVersionOf(component);
+  const latest = S.latest[component];
+  let right;
+  if (!latest) right = `当前 ${local ?? '?'} · 离线`;
+  else if (local && cmpVer(latest, local) > 0) right = `当前 ${local} → 最新 ${latest}`;
+  else right = `当前 ${local ?? '?'} · 已是最新`;
+  const prev = previousVersionOf(component);
+  if (prev && prev !== local) right += ` · 可回滚 ${prev}`;
+  return { id: component, label: `升级 ${componentLabel(component)}`, right, enabled: true };
+}
+
+async function actionServiceMenu() {
+  if (S.state === 'running') {
+    const inst = S.instances[0];
+    const choice = await pick('服务控制', [
+      { id: 'restart', label: '重启服务', right: `${baseUrl(S.port)} · PID ${inst?.pid ?? '?'}`, enabled: true },
+      { id: 'stop', label: '停止服务', right: `实例 ${S.instances.length} · PID ${inst?.pid ?? '?'}`, enabled: true },
+    ]);
+    if (choice === 'restart') await actionRestart();
+    else if (choice === 'stop') await actionStop();
+    else {
+      S.message = null;
+      draw();
+    }
+    return;
+  }
+
+  const choice = await pick('服务控制（状态未知）', [
+    { id: 'start', label: '启动服务', right: baseUrl(S.port), enabled: true },
+    { id: 'stop', label: '停止服务', right: '尝试停止残留实例', enabled: true },
+  ]);
+  if (choice === 'start') await actionStart();
+  else if (choice === 'stop') await actionStop();
+  else {
+    S.message = null;
+    draw();
+  }
+}
+
+async function actionUpdatesMenu() {
+  const agyBin = resolveAgyBinary(process.env);
+  const choice = await pick('更新与同步', [
+    { id: 'sync', label: '同步 agy-gate', right: syncSummary(), enabled: true },
+    componentUpgradeRow('opencode'),
+    componentUpgradeRow('openchamber'),
+    {
+      id: 'agy',
+      label: '升级 agy-cli',
+      right: agyBin ? `当前 ${S.agyLocal ?? '?'} · agy update` : '未找到 agy',
+      enabled: Boolean(agyBin),
+    },
+  ]);
+  if (!choice) {
     S.message = null;
     draw();
     return;
   }
-  if (component === 'agy') {
+  if (choice === 'sync') {
+    await actionSync();
+    return;
+  }
+  if (choice === 'agy') {
     await upgradeAgyCli();
     return;
   }
-  const version = await chooseVersion(component);
+  const version = await chooseVersion(choice);
   if (!version) {
     S.message = null;
     draw();
     return;
   }
-  await applyVersion(component, version);
+  await applyVersion(choice, version);
+}
+
+async function actionConfigMenu() {
+  const routerAvailable = fs.existsSync(ROUTER_BIN);
+  const choice = await pick('配置与授权', [
+    { id: 'quota', label: 'Agy 用量授权', right: quotaSummary(routerAvailable), enabled: routerAvailable },
+    { id: 'setup', label: '一键配置', right: '绑定网关 · agy-quota · MCP', enabled: true },
+  ]);
+  if (choice === 'quota') await actionQuotaAuth();
+  else if (choice === 'setup') await actionSetup();
+  else {
+    S.message = null;
+    draw();
+  }
+}
+
+async function actionToggleAgyFast() {
+  const cur = inspectAgyFastPlugin({ env: process.env, probeRipgrep: false });
+  S.agyFast = cur;
+  const wasRunning = S.state === 'running';
+
+  if (!cur.installed) {
+    if (!resolveAgyBinary(process.env)) {
+      S.message = style.warn('未检测到 agy，无法安装 agy-fast');
+      draw();
+      return;
+    }
+    const promptText = wasRunning
+      ? '安装并开启全局 agy-fast（将重启服务生效）　Enter 确认　Esc 取消'
+      : '安装并开启全局 agy-fast 加速插件　Enter 确认　Esc 取消';
+    if (!(await confirm(promptText))) {
+      S.message = '已取消';
+      draw();
+      return;
+    }
+    startSpin('安装 agy-fast 插件…');
+    const res = ensureAgyFastPlugin({ env: process.env, installIfMissing: true, forceEnable: true });
+    S.agyFast = res.status || inspectAgyFastPlugin({ env: process.env, probeRipgrep: false });
+    if (!res.ok) {
+      stopSpin(style.err(res.error || '安装 agy-fast 失败'));
+      draw();
+      return;
+    }
+    let restartFailed = false;
+    if (wasRunning) {
+      const restarted = await restartServiceWithSpinner('停止服务以应用 agy-fast…', '重启服务以加载 agy-fast…');
+      if (!restarted) restartFailed = true;
+    }
+    stopSpin(
+      restartFailed
+        ? style.warn(`已安装并开启 agy-fast，但服务重启超时，日志：${logPath(S.port)}`)
+        : style.ok(`已安装并开启全局 agy-fast${wasRunning ? '并重启生效' : ''}`),
+    );
+    draw();
+    return;
+  }
+
+  const targetEnabled = !cur.enabled;
+  const actionWord = targetEnabled ? '开启' : '关闭';
+  const promptText = wasRunning
+    ? `${actionWord}全局 agy-fast（将重启服务生效）　Enter 确认　Esc 取消`
+    : `${actionWord}全局 agy-fast 加速插件　Enter 确认　Esc 取消`;
+  if (!(await confirm(promptText))) {
+    S.message = '已取消';
+    draw();
+    return;
+  }
+
+  let restarted = true;
+  let res;
+  if (wasRunning) {
+    startSpin(`停止服务以${actionWord} agy-fast…`);
+    await ensureStopped(S);
+    startSpin(`${actionWord}全局 agy-fast…`);
+    res = setAgyFastEnabled(targetEnabled, { env: process.env });
+    S.agyFast = res.status;
+    startSpin('重启服务以生效…');
+    restarted = await ensureStarted(S.port);
+    await probeStatus(S);
+  } else {
+    startSpin(`${actionWord}全局 agy-fast…`);
+    res = setAgyFastEnabled(targetEnabled, { env: process.env });
+    S.agyFast = res.status;
+  }
+
+  let msg;
+  if (!res.ok) msg = style.err(res.error || `${actionWord}全局 agy-fast 失败`);
+  else if (wasRunning && !restarted) msg = style.warn(`已${actionWord}全局 agy-fast，但服务重启超时，日志：${logPath(S.port)}`);
+  else msg = style.ok(`已${actionWord}全局 agy-fast${wasRunning ? '并重启生效' : ''}`);
+
+  stopSpin(msg);
+  draw();
 }
 
 async function runRow(id) {
@@ -882,20 +1079,24 @@ async function runRow(id) {
   S.busy = true;
   try {
     if (id === 'start') await actionStart();
-    else if (id === 'stop') await actionStop();
-    else if (id === 'restart') await actionRestart();
-    else if (id === 'upgrade') await actionUpgrade();
-    else if (id === 'sync') await actionSync();
+    else if (id === 'service') await actionServiceMenu();
     else if (id === 'router') await actionToggleRouter();
-    else if (id === 'quota') await actionQuotaAuth();
-    else if (id === 'setup') await actionSetup();
+    else if (id === 'agy-fast') await actionToggleAgyFast();
+    else if (id === 'updates') await actionUpdatesMenu();
+    else if (id === 'config') await actionConfigMenu();
   } catch (e) {
     stopSpin(style.err(`操作失败：${String(e?.message || e)}`));
     draw();
   } finally {
     S.busy = false;
-    await probeStatus(S);
-    await refreshQuotaHealth({ runDirectProbe: false }).catch(() => {});
+    S.agyFast = inspectAgyFastPlugin({ env: process.env, probeRipgrep: false });
+    if (id === 'start' || id === 'service' || id === 'router' || id === 'config') {
+      void refreshQuotaHealth({ runDirectProbe: false })
+        .then(() => {
+          if (S.altActive && !S.busy && !S.pick) draw();
+        })
+        .catch(() => {});
+    }
   }
   return null;
 }
@@ -911,6 +1112,7 @@ function plainStatus() {
     'OpenChamber',
     `  opencode ${S.ocLocal ?? '?'} · agy ${S.agyLocal ?? '?'} · openchamber ${S.obLocal ?? '?'}`,
     `  引擎：${engineLabel}`,
+    `  Agy Fast：${agyFastSummary(S)}`,
     `  用量：${quotaSummary(true)}`,
     `  服务：${running ? '运行中' : S.state === 'unknown' ? '状态未知' : '已停止'}`,
   ];
@@ -930,14 +1132,11 @@ function helpText() {
     '  occ sync [--check]    检查或从 GitHub 同步最新代码并刷新环境配置',
     '',
     '交互菜单：',
-    '  启动服务            启动本地服务并显示地址',
-    '  停止服务            停止正在运行的实例',
-    '  重启服务            停止并重新启动当前运行中的服务实例',
-    '  升级                选择组件（opencode / openchamber / agy-cli）进行升级或回滚',
-    '  同步更新            从 GitHub 拉取 agy-gate 最新提交并刷新环境配置',
+    '  启动服务 / 服务控制  启动、停止或重启本地 OpenChamber 服务',
     '  引擎入口            在原生 OpenCode 与 agy-gate 分流网关间切换',
-    '  Agy 用量授权        为 Agy CLI 用量扩展完成或解除只读 Google OAuth 授权',
-    '  一键配置            绑定分流网关、注册 agy-quota 扩展与 openchamber MCP',
+    '  Agy Fast            开启、关闭或安装全局 agy-fast 加速插件',
+    '  更新与同步          同步 agy-gate 仓库，升级或回滚 opencode / openchamber / agy-cli',
+    '  配置与授权          管理 Agy 用量 Google OAuth 授权与一键配置（setup）',
     '  退出                等同于 q',
     '',
     '不会自动打开浏览器；地址显示在菜单里，自行用浏览器或任务栏的 OpenChamber 打开。',

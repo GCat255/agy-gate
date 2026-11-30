@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   ensureAgyFastPlugin,
   inspectAgyFastPlugin,
+  setAgyFastEnabled,
   summarizeAgyFastTool,
   unwrapAgyFastToolInvocation,
 } from '../src/agy/fast-plugin.mjs';
@@ -184,6 +185,40 @@ describe('agy-fast integration helpers', () => {
       assert.equal(healthy.version, '0.3.1');
       assert.equal(healthy.toolLoading, 'eager');
       assert.equal(healthy.eagerToolsCount, 5);
+
+      const cfgPath = path.join(geminiHome, 'config', 'config.json');
+      fs.writeFileSync(cfgPath, JSON.stringify({ plugins: { swarm: { enabled: true } } }));
+
+      const disabled = setAgyFastEnabled(false, { env });
+      assert.equal(disabled.ok, true);
+      assert.equal(disabled.action, 'disabled');
+      assert.equal(disabled.status.enabled, false);
+      assert.equal(disabled.status.healthy, false);
+      const savedAfterDisable = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      assert.equal(savedAfterDisable.plugins.swarm.enabled, true);
+      assert.equal(savedAfterDisable.plugins['agy-fast'].enabled, false);
+
+      const keptDisabled = ensureAgyFastPlugin({ env });
+      assert.equal(keptDisabled.ok, true);
+      assert.equal(keptDisabled.action, 'disabled');
+      assert.equal(keptDisabled.status.enabled, false);
+
+      const reEnabled = setAgyFastEnabled(true, { env });
+      assert.equal(reEnabled.ok, true);
+      assert.equal(reEnabled.action, 'enabled');
+      assert.equal(reEnabled.status.enabled, true);
+      assert.equal(reEnabled.status.healthy, true);
+
+      const idempotent = setAgyFastEnabled(true, { env });
+      assert.equal(idempotent.ok, true);
+      assert.equal(idempotent.action, 'unchanged');
+
+      // forceEnable overrides disabled state when explicitly requested
+      setAgyFastEnabled(false, { env });
+      const forced = ensureAgyFastPlugin({ env, forceEnable: true });
+      assert.equal(forced.ok, true);
+      assert.equal(forced.action, 'enabled');
+      assert.equal(forced.status.enabled, true);
     });
   });
 });

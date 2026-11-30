@@ -13,6 +13,7 @@ import {
   writeOccState,
 } from '../core/config.mjs';
 import { resolveOpenChamberDataDir, resolveOpenChamberWebRoot } from '../bridge/openchamber.mjs';
+import { inspectAgyFastPlugin } from '../agy/fast-plugin.mjs';
 import { createOAuthManager } from '../../extensions/agy-quota/service/oauth.js';
 import { readAntigravityQuota } from '../../extensions/agy-quota/service/quota.js';
 
@@ -339,6 +340,7 @@ export async function refreshVersions(state) {
   state.agyLocal = await localAgyVersion(resolveAgyBinary(process.env));
   state.routerMode = routerBindingState();
   state.quotaAuth = quotaAuthState();
+  state.agyFast = inspectAgyFastPlugin({ env: process.env, probeRipgrep: false });
 }
 
 async function ping(port) {
@@ -358,7 +360,7 @@ async function waitReady(port, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await ping(port)) return true;
-    await sleep(750);
+    await sleep(200);
   }
   return ping(port);
 }

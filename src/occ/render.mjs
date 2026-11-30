@@ -151,7 +151,7 @@ export function drawScreen(state, rowsMenu, { spinLabel, spinFrame, spinStartedA
     out.push('  ' + style.accent(truncate(`${state.pick.title}${range}`, cols - 4)));
     for (let i = win.start; i < win.end; i++) {
       const it = items[i];
-      out.push(paintRow(i === activeIndex ? '›' : ' ', it.label, it.right ?? '', true, i === activeIndex));
+      out.push(paintRow(i === activeIndex ? '›' : ' ', it.label, it.right ?? '', it.enabled !== false, i === activeIndex));
     }
     if (!tight) {
       out.push(divider(cols));
@@ -171,12 +171,15 @@ export function drawScreen(state, rowsMenu, { spinLabel, spinFrame, spinStartedA
 
   if (statusLine) out.push(statusLine);
 
+  const eol = process.stdout.isTTY ? '\x1b[K' : '';
+  const body = out.map((l) => `${l}${eol}`).join('\n');
+
   let chunk = '';
   if (ALT_SCREEN) {
-    chunk = '\x1b[H' + out.join('\n') + '\x1b[J';
+    chunk = '\x1b[H' + body + '\x1b[J';
   } else {
     if (state.renderedLines > 0) chunk += `\x1b[${state.renderedLines}A\x1b[0J`;
-    chunk += out.join('\n') + '\n';
+    chunk += body + '\n';
     state.renderedLines = out.length;
   }
   process.stdout.write(chunk);
