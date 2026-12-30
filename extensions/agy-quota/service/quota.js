@@ -160,6 +160,20 @@ function pickSummaryFallbackBucket(existing, candidate) {
   return existing;
 }
 
+function inferModelQuotaWindow(resetAt, now = Date.now()) {
+  if (typeof resetAt !== 'number' || !Number.isFinite(resetAt)) {
+    return { label: '5h', windowSeconds: 18_000 };
+  }
+  const remainingSeconds = Math.max(0, Math.round((resetAt - now) / 1000));
+  if (remainingSeconds > 36 * 60 * 60) {
+    return { label: 'Weekly', windowSeconds: 604_800 };
+  }
+  if (remainingSeconds > 10 * 60 * 60) {
+    return { label: 'Daily', windowSeconds: 86_400 };
+  }
+  return { label: '5h', windowSeconds: 18_000 };
+}
+
 function sanitizeErrorMessage(error, fallback = '读取 Antigravity 用量失败') {
   const raw = (error instanceof Error ? error.message : String(error ?? '')).trim();
   if (!raw) return fallback;
@@ -183,38 +197,62 @@ export function transformQuotaPayloads({ summaryPayload, modelsPayload = null, p
         usedPercent,
         windowSeconds: inferWindowSeconds(bucket.window || bucket.bucketId),
         resetAt: parseResetTimestamp(bucket.resetTime),
-        valueLabel: null,
+        valueLabel: bucket.remainingFraction >= 1 && !bucket.resetTime ? '未开始计时' : null,
       };
     }
   }
 
-  // Only aggregate into Gemini / Claude / GPT pool summaries when summaryPayload had no buckets.
-  if (Object.keys(windows).length === 0) {
-    const rawModels = modelsPayload?.models && typeof modelsPayload.models === 'object' ? modelsPayload.models : {};
-    let gemini = null;
-    let claudeGpt = null;
-    for (const [modelId, info] of Object.entries(rawModels)) {
-      const remainingFraction = info?.quotaInfo?.remainingFraction;
-      if (typeof remainingFraction !== 'number') continue;
-      const usedPercent = clampPercent((1 - remainingFraction) * 100);
-      if (usedPercent === null) continue;
-      const resetAt = parseResetTimestamp(info?.quotaInfo?.resetTime);
-      const candidate = {
-        usedPercent,
-        windowSeconds: 18_000,
-        resetAt,
-        valueLabel: null,
-      };
-      const lower = modelId.toLowerCase();
-      if (lower.includes('gemini')) {
-        gemini = pickSummaryFallbackBucket(gemini, candidate);
-      } else if (lower.includes('claude') || lower.includes('gpt')) {
-        claudeGpt = pickSummaryFallbackBucket(claudeGpt, candidate);
-      }
+  // Some accounts only expose the third-party pool through retrieveUserQuotaSummary,
+  // while Gemini quota and active reset timestamps remain available exclusively
+  // through fetchAvailableModels. Merge those details without replacing richer
+  // window-specific entries returned by retrieveUserQuotaSummary.
+  const windowKeys = Object.keys(windows);
+  const hasGeminiWindow = windowKeys.some((key) => key === 'Gemini' || key.startsWith('Gemini ('));
+  const hasClaudeGptWindow = windowKeys.some(
+    (key) => key === 'Claude / GPT' || key.startsWith('Claude / GPT ('),
+  );
+  const rawModels = modelsPayload?.models && typeof modelsPayload.models === 'object'
+    ? modelsPayload.models
+    : {};
+  let gemini = null;
+  let claudeGpt = null;
+  for (const [modelId, info] of Object.entries(rawModels)) {
+    const remainingFraction = info?.quotaInfo?.remainingFraction;
+    if (typeof remainingFraction !== 'number') continue;
+    const usedPercent = clampPercent((1 - remainingFraction) * 100);
+    if (usedPercent === null) continue;
+    const resetAt = parseResetTimestamp(info?.quotaInfo?.resetTime);
+    const inferredWindow = inferModelQuotaWindow(resetAt);
+    const candidate = {
+      usedPercent,
+      windowSeconds: inferredWindow.windowSeconds,
+      windowLabel: inferredWindow.label,
+      resetAt,
+      valueLabel: remainingFraction >= 1 && resetAt === null ? '未开始计时' : null,
+    };
+    const lower = modelId.toLowerCase();
+    if (lower.includes('gemini')) {
+      gemini = pickSummaryFallbackBucket(gemini, candidate);
+    } else if (lower.includes('claude') || lower.includes('gpt')) {
+      claudeGpt = pickSummaryFallbackBucket(claudeGpt, candidate);
     }
-    if (gemini) windows['Gemini'] = gemini;
-    if (claudeGpt) windows['Claude / GPT'] = claudeGpt;
   }
+  const mergeModelPool = (groupLabel, hasGroupWindow, candidate) => {
+    if (!candidate) return;
+    const key = `${groupLabel} (${candidate.windowLabel})`;
+    if (!hasGroupWindow) {
+      const { windowLabel: _, ...window } = candidate;
+      windows[key] = window;
+      return;
+    }
+    const existing = windows[key];
+    if (existing && existing.resetAt === null && candidate.resetAt !== null) {
+      existing.resetAt = candidate.resetAt;
+      existing.valueLabel = null;
+    }
+  };
+  mergeModelPool('Gemini', hasGeminiWindow, gemini);
+  mergeModelPool('Claude / GPT', hasClaudeGptWindow, claudeGpt);
 
   if (Object.keys(windows).length === 0) {
     return {
@@ -289,24 +327,20 @@ export async function readAntigravityQuota(oauthManager, options = {}) {
     }
 
     let modelsPayload = null;
-    const hasSummaryBuckets = Array.isArray(summaryPayload?.groups)
-      && summaryPayload.groups.some((g) => Array.isArray(g?.buckets) && g.buckets.length > 0);
-    if (!hasSummaryBuckets) {
-      try {
-        modelsPayload = await postAcrossEndpoints(
-          endpoints,
-          '/v1internal:fetchAvailableModels',
-          accessToken,
-          requestBody,
-          fetchImpl,
-        );
-      } catch (error) {
-        if (error && (error.status === 401 || error.status === 403)) {
-          throw error;
-        }
-        if (!summaryPayload) {
-          throw summaryError || error;
-        }
+    try {
+      modelsPayload = await postAcrossEndpoints(
+        endpoints,
+        '/v1internal:fetchAvailableModels',
+        accessToken,
+        requestBody,
+        fetchImpl,
+      );
+    } catch (error) {
+      if (error && (error.status === 401 || error.status === 403)) {
+        throw error;
+      }
+      if (!summaryPayload) {
+        throw summaryError || error;
       }
     }
 

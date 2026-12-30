@@ -253,13 +253,59 @@ describe('agy-quota payload transformation & HTTP service', () => {
         },
       },
     });
-    assert.deepEqual(Object.keys(out.usage.windows), ['Gemini', 'Claude / GPT']);
-    assert.equal(out.usage.windows.Gemini.usedPercent, 40);
-    assert.equal(out.usage.windows['Claude / GPT'].usedPercent, 30);
+    assert.deepEqual(Object.keys(out.usage.windows), ['Gemini (5h)', 'Claude / GPT (5h)']);
+    assert.equal(out.usage.windows['Gemini (5h)'].usedPercent, 40);
+    assert.equal(out.usage.windows['Claude / GPT (5h)'].usedPercent, 30);
     assert.equal(out.usage.models, undefined);
   });
 
-  it('serves /health and /quota (unconfigured & configured) without calling fetchAvailableModels when summary succeeds', async () => {
+  it('merges model quota and active reset timestamps into partial summary windows', () => {
+    const geminiResetAt = Date.now() + 4 * 24 * 60 * 60 * 1000;
+    const claudeResetAt = Date.now() + 2 * 60 * 60 * 1000;
+    const out = transformQuotaPayloads({
+      summaryPayload: {
+        groups: [
+          {
+            displayName: 'Claude and GPT models',
+            buckets: [
+              { window: 'weekly', remainingFraction: 1 },
+              { window: '5h', remainingFraction: 1 },
+            ],
+          },
+        ],
+      },
+      modelsPayload: {
+        models: {
+          'gemini-4-hydrogen': {
+            quotaInfo: {
+              remainingFraction: 0.010513117,
+              resetTime: new Date(geminiResetAt).toISOString(),
+            },
+          },
+          'claude-sonnet-5-5': {
+            quotaInfo: {
+              remainingFraction: 0.4,
+              resetTime: new Date(claudeResetAt).toISOString(),
+            },
+          },
+        },
+      },
+    });
+
+    assert.deepEqual(Object.keys(out.usage.windows), [
+      'Claude / GPT (Weekly)',
+      'Claude / GPT (5h)',
+      'Gemini (Weekly)',
+    ]);
+    assert.equal(out.usage.windows['Claude / GPT (Weekly)'].usedPercent, 0);
+    assert.equal(out.usage.windows['Claude / GPT (Weekly)'].valueLabel, '未开始计时');
+    assert.equal(out.usage.windows['Claude / GPT (5h)'].resetAt, claudeResetAt);
+    assert.equal(out.usage.windows['Gemini (Weekly)'].usedPercent, 99);
+    assert.equal(out.usage.windows['Gemini (Weekly)'].windowSeconds, 604800);
+    assert.equal(out.usage.windows['Gemini (Weekly)'].resetAt, geminiResetAt);
+  });
+
+  it('serves /health and /quota (unconfigured & configured) and enriches summary data from models', async () => {
     await withTempDir(async (dir) => {
       const authFile = path.join(dir, 'quota-auth.json');
       let modelsEndpointCalled = false;
@@ -280,7 +326,16 @@ describe('agy-quota payload transformation & HTTP service', () => {
         }
         if (u.includes(':fetchAvailableModels')) {
           modelsEndpointCalled = true;
-          return new Response('{}', { status: 200 });
+          return new Response(JSON.stringify({
+            models: {
+              'gemini-4-hydrogen': {
+                quotaInfo: {
+                  remainingFraction: 0.8,
+                  resetTime: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+                },
+              },
+            },
+          }), { status: 200 });
         }
         return new Response('{}', { status: 404 });
       };
@@ -337,7 +392,7 @@ describe('agy-quota payload transformation & HTTP service', () => {
         assert.equal(confJson.data.usage.windows['Gemini (5h)'].usedPercent, 20);
         assert.equal(confJson.data.usage.windows['Gemini (5h)'].resetAt, 1795266000 * 1000);
         assert.equal(confJson.data.usage.models, undefined);
-        assert.equal(modelsEndpointCalled, false);
+        assert.equal(modelsEndpointCalled, true);
       } finally {
         await new Promise((resolve) => server.close(resolve));
       }
